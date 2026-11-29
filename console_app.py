@@ -26,7 +26,9 @@ from triage_logs import triage
 
 MAX_BODY = 1024 * 1024
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-          "/styles.css": ("styles.css", "text/css; charset=utf-8")}
+          "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+          "/motion-ui.js": ("motion-ui.js", "text/javascript; charset=utf-8"),
+          "/vendor/motion-14.14.0.js": ("vendor/motion-14.14.0.js", "text/javascript; charset=utf-8")}
 
 
 def now():
@@ -122,6 +124,8 @@ CREATE TABLE IF NOT EXISTS triages(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,
                     db.execute(f"ALTER TABLE {table} ADD COLUMN maintenance_version INTEGER NOT NULL DEFAULT 0")
             if "source" not in {column["name"] for column in db.execute("PRAGMA table_info(runs)")}:
                 db.execute("ALTER TABLE runs ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
+            if "version" not in {column["name"] for column in db.execute("PRAGMA table_info(services)")}:
+                db.execute("ALTER TABLE services ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
             self._init_change_history(db)
             saved = db.execute("SELECT value FROM console_settings WHERE key='interval_seconds'").fetchone()
             self.schedule_interval = saved[0] if saved and 10 <= saved[0] <= 3600 else 60
@@ -254,6 +258,7 @@ CREATE TABLE IF NOT EXISTS triages(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,
                 window=db.execute("SELECT id,reason,expires_at FROM maintenance WHERE service_id=? AND ended_at IS NULL AND expires_at>? ORDER BY started_at DESC LIMIT 1", (row["id"],time.time())).fetchone()
                 value["maintenance"] = dict(window) if window else None
                 value["maintenance_version"] = row["maintenance_version"]
+                value["version"] = row["version"]
                 results.append(value)
             return results
 
@@ -293,12 +298,22 @@ CREATE TABLE IF NOT EXISTS triages(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,
                 raise RequestError("The maintenance window has already ended or was not found.",404)
         return {"ended":True}
 
-    def save_service(self, payload, identity=None):
+    @staticmethod
+    def _check_service_version(current, expected_version):
+        if expected_version is not None:
+            if type(expected_version) is not int or expected_version < 1:
+                raise RequestError("Expected service version must be a positive integer.")
+            if current and current["version"] != expected_version:
+                raise RequestError("This service changed since it was opened. Close and reopen it before trying again.", 412)
+
+    def save_service(self, payload, identity=None, expected_version=None):
         fields = service_fields(payload)
         with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")  # Version check and write share one SQLite transaction.
             current = db.execute("SELECT * FROM services WHERE id=?", (identity,)).fetchone() if identity else None
             if identity and not current:
                 raise RequestError("Service not found.", 404)
+            self._check_service_version(current, expected_version)
             if not identity and db.execute("SELECT COUNT(*) FROM services").fetchone()[0] >= 50:
                 raise RequestError("The local console supports up to 50 services.")
             try:
@@ -306,7 +321,7 @@ CREATE TABLE IF NOT EXISTS triages(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,
                     changed = any(current[key] != fields[value] for key, value in (("name", "name"), ("group_name", "group"), ("protocol", "type"), ("target", "target"), ("timeout", "timeout"), ("expected_status", "expected_status")))
                     if changed:
                         self._resolve_incidents(db, identity, "configuration_changed")
-                    db.execute("UPDATE services SET name=?,group_name=?,protocol=?,target=?,timeout=?,expected_status=?,enabled=?,revision=revision+? WHERE id=?", (fields["name"], fields["group"], fields["type"], fields["target"], fields["timeout"], fields["expected_status"], int(fields["enabled"]), int(changed), identity))
+                    db.execute("UPDATE services SET name=?,group_name=?,protocol=?,target=?,timeout=?,expected_status=?,enabled=?,revision=revision+?,version=version+? WHERE id=?", (fields["name"], fields["group"], fields["type"], fields["target"], fields["timeout"], fields["expected_status"], int(fields["enabled"]), int(changed), int(changed or current["enabled"] != int(fields["enabled"])), identity))
                 else:
                     identity = uuid.uuid4().hex
                     db.execute("INSERT INTO services(id,name,group_name,protocol,target,timeout,expected_status,enabled,revision,is_demo,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (identity, fields["name"], fields["group"], fields["type"], fields["target"], fields["timeout"], fields["expected_status"], int(fields["enabled"]), 1, 0, now()))
@@ -314,8 +329,11 @@ CREATE TABLE IF NOT EXISTS triages(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,
                 raise RequestError("A service with this name already exists.", 409) from None
         return {"id": identity}
 
-    def delete_service(self, identity):
+    def delete_service(self, identity, expected_version=None):
         with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("SELECT version FROM services WHERE id=?", (identity,)).fetchone()
+            self._check_service_version(current, expected_version)
             self._resolve_incidents(db, identity, "service_removed")
             if db.execute("DELETE FROM services WHERE id=?", (identity,)).rowcount != 1:
                 raise RequestError("Service not found.", 404)
@@ -867,7 +885,7 @@ CREATE TABLE IF NOT EXISTS triages(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,
                 for name, protocol, target in targets:
                     current = db.execute("SELECT id,target FROM services WHERE name=?", (name,)).fetchone()
                     if current:
-                        db.execute("UPDATE services SET target=?,enabled=1,revision=revision+? WHERE id=?", (target, int(current["target"] != target), current["id"]))
+                        db.execute("UPDATE services SET target=?,enabled=1,revision=revision+?,version=version+? WHERE id=?", (target, int(current["target"] != target), int(current["target"] != target or not current["enabled"]), current["id"]))
                     else:
                         db.execute("INSERT INTO services(id,name,group_name,protocol,target,timeout,expected_status,enabled,revision,is_demo,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (uuid.uuid4().hex, name, "local-lab", protocol, target, 3, 200, 1, 1, 1, now()))
         elif not any(item["is_demo"] for item in self.services()):
@@ -1005,6 +1023,16 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if mutation and not secrets.compare_digest(self.headers.get("X-Console-Token", ""), self.state.token):
             raise RequestError("Refresh the console before making changes.", 403)
 
+    def service_version(self):
+        import re
+        value = self.headers.get("If-Match")
+        if value is None:
+            return None  # Legacy API callers remain supported.
+        match = re.fullmatch(r'"([1-9][0-9]{0,17})"', value)
+        if not match:
+            raise RequestError('If-Match must contain a quoted positive service version.')
+        return int(match[1])
+
     def body(self):
         if self.headers.get_content_type() != "application/json":
             raise RequestError("Send JSON content.", 415)
@@ -1058,7 +1086,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                         raise RequestError("Timeline is unavailable.", 404)
                     return self.response(200, target.read_text(encoding="utf-8"), "text/html; charset=utf-8", sandbox=True)
             if method == "DELETE" and path.startswith("/api/services/"):
-                return self.response(200, self.state.delete_service(path.split("/")[-1]))
+                return self.response(200, self.state.delete_service(path.split("/")[-1], self.service_version()))
             payload = self.body() if method in ("POST", "PATCH") else {}
             if method == "PATCH" and path.startswith("/api/incidents/"):
                 return self.response(200, self.state.update_incident(path.split("/")[-1], payload))
@@ -1075,7 +1103,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if method == "PATCH" and path.startswith("/api/services/") and path.endswith("/latency-objective"):
                 return self.response(200,self.state.save_latency_objective(path.split("/")[3],payload))
             if method == "PATCH" and path.startswith("/api/services/"):
-                return self.response(200, self.state.save_service(payload, path.split("/")[-1]))
+                return self.response(200, self.state.save_service(payload, path.split("/")[-1], self.service_version()))
             if method == "PATCH" and path == "/api/schedule":
                 return self.response(200, self.state.configure_schedule(payload))
             if method == "POST" and path.startswith("/api/exports/") and path.endswith("/save"):

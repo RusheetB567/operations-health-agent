@@ -1348,5 +1348,76 @@ class ConsoleTests(unittest.TestCase):
             upgraded.close()
 
 
+    def test_service_versions_protect_updates_and_noops(self):
+        identity=self.state.save_service(self.service())["id"]
+        self.assertEqual(self.state.services()[0]['version'],1)
+        self.state.save_service(self.service(),identity,expected_version=1)
+        self.assertEqual(self.state.services()[0]['version'],1)
+        self.state.save_service({**self.service(),"enabled":False},identity,expected_version=1)
+        current=self.state.services()[0]
+        self.assertEqual(current['version'],2)
+        self.assertEqual(current['revision'],1) # Pausing does not invent a new probe configuration.
+        count=len(self.state.change_history()['items'])
+        with self.assertRaises(RequestError) as error:
+            self.state.save_service({**self.service(),"timeout":4},identity,expected_version=1)
+        self.assertEqual(error.exception.status,412)
+        self.assertEqual(len(self.state.change_history()['items']),count)
+        self.assertFalse(self.state.services()[0]['enabled'])
+
+    def test_conditional_service_http_validation_and_delete(self):
+        identity=self.state.save_service(self.service())["id"]
+        path=f'/api/services/{identity}'
+        for version in ('1','"0"','"-1"','W/"1"','*','"999999999999999999999"'):
+            self.assertEqual(self.request(path,'PATCH',self.service(),{'If-Match':version})[0],400)
+        self.assertEqual(self.request(path,'PATCH',{**self.service(),"timeout":4},{'If-Match':'"1"'})[0],200)
+        self.assertEqual(self.request(path,'DELETE',headers={'If-Match':'"1"'})[0],412)
+        self.assertEqual(len(self.state.services()),1)
+        self.assertEqual(self.request(path,'DELETE',headers={'If-Match':'"2"'})[0],200)
+
+    def test_concurrent_conditional_service_edits_have_one_winner(self):
+        from concurrent.futures import ThreadPoolExecutor
+        identity=self.state.save_service(self.service())["id"]
+        barrier=threading.Barrier(2)
+        def edit(timeout):
+            barrier.wait(timeout=5)
+            return self.request(f'/api/services/{identity}','PATCH',{**self.service(),"timeout":timeout},{'If-Match':'"1"'})[0]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures=[pool.submit(edit,value) for value in (4,5)]
+            self.assertEqual(sorted(future.result() for future in futures),[200,412])
+        self.assertEqual(self.state.services()[0]['version'],2)
+
+    def test_service_version_survives_restart_and_legacy_clients(self):
+        identity=self.state.save_service(self.service())["id"]
+        self.state.save_service({**self.service(),"timeout":4},identity)
+        other=ConsoleState(self.root)
+        try:
+            self.assertEqual(other.services()[0]['version'],2)
+            other.save_service({**self.service(),"timeout":5},identity,expected_version=2)
+        finally:
+            other.close()
+        self.assertEqual(self.state.services()[0]['version'],3)
+
+
+    def test_conditional_edits_are_atomic_across_state_instances(self):
+        from concurrent.futures import ThreadPoolExecutor
+        identity=self.state.save_service(self.service())["id"]
+        other=ConsoleState(self.root)
+        barrier=threading.Barrier(2)
+        def edit(state,timeout):
+            barrier.wait(timeout=5)
+            try:
+                state.save_service({**self.service(),"timeout":timeout},identity,expected_version=1)
+                return 200
+            except RequestError as error:
+                return error.status
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures=[pool.submit(edit,state,value) for state,value in ((self.state,4),(other,5))]
+                self.assertEqual(sorted(future.result() for future in futures),[200,412])
+            self.assertEqual(self.state.services()[0]['version'],2)
+        finally:
+            other.close()
+
+
 if __name__ == '__main__':
     unittest.main()

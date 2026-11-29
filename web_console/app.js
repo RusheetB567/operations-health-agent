@@ -3,8 +3,10 @@
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let changeItems=[], changeCursor=null, changeBusy=false;
-let model = null, editing = null, deleting = null, loading = false, toastTimer;
+let frontendPrefs=readFrontendPrefs(), watchOnly=false, inspectorIdentity=null, inspectorGeneration=0;
+let model = null, editing = null, deleting = null, refreshFlight = null, toastTimer, editingVersion=null, editingEnabled=true, deletingVersion=null;
 const titles = {
+ about: ['WORKSPACE / ABOUT', 'About SignalDesk', 'Understand the platform, the workflow and the evidence behind each result.', 'About SignalDesk'],
  changes: ['WORKSPACE / CONTEXT', 'Configuration history', 'Review local service and reliability objective edits before investigating a failure.', 'Change history'],
  reliability: ['WORKSPACE / RELIABILITY', 'Reliability intelligence', 'Understand sampled health, evidence coverage and your failure allowance.', 'Reliability'],
  incidents: ['WORKSPACE / RESPONSE', 'Incident workspace', 'Acknowledge failures, record your investigation and verify recovery.', 'Incidents'],
@@ -18,11 +20,24 @@ function toast(message, bad=false) {
  clearTimeout(toastTimer); $('toast').textContent = message; $('toast').className = 'toast' + (bad ? ' bad' : ''); $('toast').hidden=false;
  toastTimer=setTimeout(() => $('toast').hidden=true, 5000);
 }
-async function api(path, method='GET', body) {
- const response = await fetch(path, {method, headers: {'X-Console-Token': document.querySelector('meta[name="console-token"]').content, ...(body === undefined ? {} : {'Content-Type':'application/json'})}, ...(body === undefined ? {} : {body: JSON.stringify(body)})});
- const result = await response.json();
- if (!response.ok) throw new Error(result.error || 'The request could not complete.');
- return result;
+class ApiError extends Error {
+ constructor(message,status=0,requestId=null){super(message);this.name='ApiError';this.status=status;this.requestId=requestId;}
+}
+async function api(path, method='GET', body, options={}) {
+ const controller=new AbortController();
+ const timeout=setTimeout(()=>controller.abort(),30000);
+ try {
+  const response=await fetch(path,{method,signal:controller.signal,headers:{'X-Console-Token':document.querySelector('meta[name="console-token"]').content,...(body===undefined?{}:{'Content-Type':'application/json'}),...(options.version==null?{}:{'If-Match':`"${options.version}"`})},...(body===undefined?{}:{body:JSON.stringify(body)})});
+  let result;
+  try{result=await response.json();}catch(error){if(controller.signal.aborted)throw error;throw new ApiError('The console returned an unreadable response. Refresh the workspace before continuing.',response.status);}
+  if(!result||typeof result!=='object'||Array.isArray(result))throw new ApiError('The console returned an unexpected response.',response.status);
+  if(!response.ok){const id=typeof result.request_id==='string'&&/^[a-f0-9]{12}$/.test(result.request_id)?result.request_id:null;throw new ApiError((typeof result.error==='string'?result.error:'The request could not complete.')+(id?` Reference: ${id}`:''),response.status,id);}
+  return result;
+ }catch(error){
+  if(error instanceof ApiError)throw error;
+  const uncertain=method==='GET'?'Try refreshing the workspace.':'The operation may have completed. Refresh and check its state before trying again.';
+  throw new ApiError((controller.signal.aborted?'The request timed out. ':'The console connection was interrupted. ')+uncertain);
+ }finally{clearTimeout(timeout);}
 }
 const badge = state => `<span class="badge ${esc(state)}">${esc(state.replaceAll('_',' '))}</span>`;
 const date = value => value ? new Date(value).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'}) : 'Not checked';
@@ -30,7 +45,7 @@ const duration = value => Number.isFinite(value) ? `${Math.round(value)} ms` : '
 const empty = (title, description) => `<div class="empty-state"><div class="empty-icon">⌁</div><strong>${esc(title)}</strong><p>${esc(description)}</p></div>`;
 function serviceTable(items, compact=false) {
  if (!items.length) return empty('No services here yet', 'Add a local endpoint or start the controlled lab.');
- return `<div class="table-wrap"><table><thead><tr><th>Service</th><th>Status</th><th>Duration</th>${compact ? '' : '<th>Group</th>'}<th>Actions</th></tr></thead><tbody>${items.map(s => `<tr><td><div class="service-cell"><span class="service-glyph">${s.type === 'http' ? 'H' : 'T'}</span><div><div class="service-name">${esc(s.name)} ${s.is_demo ? '<span class="protocol">LAB</span>' : ''}</div><div class="service-target" title="${esc(s.target)}">${esc(s.target)}</div></div></div></td><td>${badge(!s.enabled ? 'paused' : s.maintenance ? 'maintenance' : s.last?.status || 'unchecked')}</td><td class="mono">${duration(s.last?.detail?.duration_ms)}</td>${compact ? '' : `<td>${esc(s.group)}</td>`}<td><div class="row-actions"><button class="text-button" data-check="${s.id}" ${!s.enabled || s.maintenance || model.active_run ? 'disabled' : ''}>Check</button>${compact ? '' : `<button class="text-button" data-edit="${s.id}">Edit</button><button class="text-button" data-toggle="${s.id}">${s.enabled ? 'Pause' : 'Enable'}</button><button class="text-button" data-maintenance="${s.id}">${s.maintenance ? 'View maintenance' : 'Maintenance'}</button><button class="text-button destructive" data-delete="${s.id}">Remove</button>`}</div></td></tr>`).join('')}</tbody></table></div>`;
+ return `<div class="table-wrap"><table><thead><tr><th>Service</th><th>Status</th><th>Duration</th>${compact ? '' : '<th>Group</th>'}<th>Actions</th></tr></thead><tbody>${items.map(s => `<tr><td><div class="service-cell"><span class="service-glyph">${s.type === 'http' ? 'H' : 'T'}</span><div><div class="service-name"><button class="service-name-link" data-inspect="${s.id}">${esc(s.name)}</button> ${s.is_demo ? '<span class="protocol">LAB</span>' : ''}</div><div class="service-target" title="${esc(s.target)}">${esc(s.target)}</div></div></div></td><td>${badge(!s.enabled ? 'paused' : s.maintenance ? 'maintenance' : s.last?.status || 'unchecked')}</td><td class="mono">${duration(s.last?.detail?.duration_ms)}</td>${compact ? '' : `<td>${esc(s.group)}</td>`}<td><div class="row-actions"><button class="watch-star" data-watch="${s.id}" aria-pressed="${frontendPrefs.watchlist.includes(s.id)}" aria-label="${frontendPrefs.watchlist.includes(s.id)?'Unwatch':'Watch'} ${esc(s.name)}">${frontendPrefs.watchlist.includes(s.id)?'★':'☆'}</button><button class="text-button" data-inspect="${s.id}">Inspect</button><button class="text-button" data-check="${s.id}" ${!s.enabled || s.maintenance || model.active_run ? 'disabled' : ''}>Check</button>${compact ? '' : `<button class="text-button" data-edit="${s.id}">Edit</button><button class="text-button" data-toggle="${s.id}">${s.enabled ? 'Pause' : 'Enable'}</button><button class="text-button" data-maintenance="${s.id}">${s.maintenance ? 'View maintenance' : 'Maintenance'}</button><button class="text-button destructive" data-delete="${s.id}">Remove</button>`}</div></td></tr>`).join('')}</tbody></table></div>`;
 }
 function runTable(items) {
  if (!items.length) return empty('Your check history starts here', 'Run a check to save an observation.');
@@ -41,11 +56,12 @@ function renderServices() {
  if (!model) return;
  const search=$('service-search').value.toLowerCase(), group=$('group-filter').value;
  const status=$('service-status').value, sort=$('service-sort').value;
- const items=model.services.filter(s => (!group || s.group===group) && (status==='all'||serviceState(s)===status) && `${s.name} ${s.target} ${s.group}`.toLowerCase().includes(search));
+ const items=model.services.filter(s => (!watchOnly||frontendPrefs.watchlist.includes(s.id)) && (!group || s.group===group) && (status==='all'||serviceState(s)===status) && `${s.name} ${s.target} ${s.group}`.toLowerCase().includes(search));
  const priority={warning:0,unchecked:1,healthy:2,maintenance:3,paused:4};
  items.sort((a,b)=> (sort==='duration' ? (b.last?.detail?.duration_ms??-1)-(a.last?.detail?.duration_ms??-1) : sort==='attention' ? (priority[serviceState(a)]??5)-(priority[serviceState(b)]??5) : 0) || a.name.localeCompare(b.name));
  $('service-table').innerHTML=items.length ? serviceTable(items) : model.services.length ? empty('No services match these filters', 'Try another status, group or search term.') : serviceTable(items);
  $('service-count-label').textContent=`${items.length} of ${model.services.length} services`;
+ $('watch-filter').setAttribute('aria-pressed',String(watchOnly));renderSavedViews();
 }
 function render() {
  const {summary:s,services,runs,host,lab}=model;
@@ -62,6 +78,7 @@ function render() {
  $('overview-service-table').innerHTML=serviceTable(services.slice(0,5),true);
  const selected=$('group-filter').value;
  $('group-filter').innerHTML='<option value="">All groups</option>'+[...new Set(services.map(s=>s.group))].sort().map(g=>`<option value="${esc(g)}">${esc(g)}</option>`).join('');
+ if(selected && !services.some(s=>s.group===selected))$('group-filter').insertAdjacentHTML('beforeend',`<option value="${esc(selected)}">${esc(selected)} (not available)</option>`);
  $('group-filter').value=selected; renderServices();
  $('runs-table').innerHTML=runTable(runs);
  $('recent-runs').innerHTML=runs.length ? runs.slice(0,3).map(r=>`<div class="run-line"><span class="run-symbol">${r.state==='completed' ? '✓' : '⌁'}</span><div><strong>${r.report ? `${r.report.summary.total} services checked` : esc(r.state)}</strong><p>${date(r.started_at)}</p></div>${badge(r.report?.status || r.state)}<button class="text-button" data-run="${r.id}">Details</button></div>`).join('') : empty('No check runs yet','Start the lab or connect your first service.');
@@ -79,30 +96,45 @@ function render() {
  $('run-checks-button').disabled=Boolean(model.active_run) || !s.monitoring;
  $('run-checks-button').querySelector('span').textContent=model.active_run ? 'Checking…' : 'Run checks';
  $('updated-at').textContent=`Updated ${new Date().toLocaleTimeString()}`;
+ renderAbout();
 }
-async function refresh() {
- if (loading) return;
- loading=true;
- try { model=await api('/api/overview'); render(); $('connection-error').hidden=true; $('connection-status').classList.remove('disconnected'); $('connection-label').textContent='Connected'; }
- catch(error) { $('connection-status').classList.add('disconnected'); $('connection-label').textContent='Disconnected'; $('connection-error').textContent=`Connection interrupted. ${error.message}`; $('connection-error').hidden=false; }
- finally { loading=false; }
+function validateOverview(value){
+ const invalid=()=>{throw new Error('The workspace snapshot is incomplete. Restart the console and refresh before making changes.');};
+ if(!value||['services','runs','incidents','maintenance_windows'].some(key=>!Array.isArray(value[key])))invalid();
+ if(['summary','host','lab','schedule'].some(key=>!value[key]||typeof value[key]!=='object'||Array.isArray(value[key])))invalid();
+ if(value.services.some(service=>!service||['id','name','group','target','type'].some(key=>typeof service[key]!=='string')||typeof service.enabled!=='boolean'||!Number.isSafeInteger(service.version)||service.version<1))invalid();
+ return value;
 }
-async function change(path,method,body) {
- try { const result=await api(path,method,body); await refresh(); return result; }
- catch(error) { toast(error.message,true); return null; }
+async function refresh(force=false) {
+ if(refreshFlight){const pending=refreshFlight;await pending;if(!force)return await pending;return refresh(true);}
+ const task=(async()=>{
+  try {const next=validateOverview(await api('/api/overview'));model=next;render();$('connection-error').hidden=true;$('connection-status').classList.remove('disconnected');$('connection-label').textContent='Connected';return true;}
+  catch(error){$('connection-status').classList.add('disconnected');$('connection-label').textContent='Disconnected';$('connection-error').textContent=`Connection interrupted. ${error.message}`;$('connection-error').hidden=false;$('about-data-status').textContent='Connection unavailable. Figures, if shown, reflect the last successful workspace refresh.';return false;}
+ })();
+ refreshFlight=task;
+ try{return await task;}finally{if(refreshFlight===task)refreshFlight=null;}
+}
+async function change(path,method,body,options={}) {
+ try {const result=await api(path,method,body,options);await refresh(true);return result;}
+ catch(error){toast(error.message,true);if(error.status===412)await refresh(true);return null;}
 }
 function navigate() {
- const view=location.hash.slice(1) in titles ? location.hash.slice(1) : 'overview';
+ const view=Object.hasOwn(titles,location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
  document.querySelectorAll('.page').forEach(p=>p.hidden=p.id!==`page-${view}`);
  document.querySelectorAll('[data-view]').forEach(b=>{b.classList.toggle('active',b.dataset.view===view); b.setAttribute('aria-current',b.dataset.view===view ? 'page' : 'false');});
+ document.querySelector('.heading-actions').hidden=view==='about';
+ if(view==='about')window.scrollTo(0,0);
  const t=titles[view]; ['page-eyebrow','page-title','page-subtitle','breadcrumb-label'].forEach((id,i)=>$(id).textContent=t[i]);
+ window.SignalMotion?.enter(view);
  if(view==='changes') loadChanges();
  if(view==='reliability') loadReliability();
  if(view==='evidence') loadEvidence();
  if(view==='triage') api('/api/triage/latest').then(r=>renderTriage(r.summary)).catch(e=>toast(e.message,true));
 }
 function openService(id=null) {
- editing=id; const s=model.services.find(s=>s.id===id);
+ if(!model){toast('Wait for the workspace to connect.',true);return;}
+ const s=model.services.find(s=>s.id===id);if(id&&!s){toast('This service is no longer available.',true);return;}
+ editing=id;editingVersion=s?.version??null;editingEnabled=s?.enabled??true;
  $('service-form').reset(); $('service-form-error').hidden=true;
  $('service-dialog-title').textContent=s ? 'Edit local service' : 'Connect a service';
  for(const [id,key] of [['name','name'],['group','group'],['type','type'],['target','target'],['timeout','timeout'],['status','expected_status']]) if(s) $(`field-${id}`).value=s[key];
@@ -112,10 +144,9 @@ function openService(id=null) {
 $('service-form').addEventListener('submit',async event=>{
  event.preventDefault(); const button=$('save-service-button'); button.disabled=true;
  try {
-  const existing=model.services.find(s=>s.id===editing);
-  const payload={name:$('field-name').value,group:$('field-group').value,type:$('field-type').value,target:$('field-target').value,timeout:Number($('field-timeout').value),expected_status:Number($('field-status').value),enabled:existing?.enabled ?? true};
-  await api(editing ? `/api/services/${editing}` : '/api/services',editing ? 'PATCH' : 'POST',payload);
-  $('service-dialog').close(); await refresh(); toast('Service saved. Run a check to observe its health.');
+  const payload={name:$('field-name').value,group:$('field-group').value,type:$('field-type').value,target:$('field-target').value,timeout:Number($('field-timeout').value),expected_status:Number($('field-status').value),enabled:editingEnabled};
+  await api(editing ? `/api/services/${editing}` : '/api/services',editing ? 'PATCH' : 'POST',payload,{version:editingVersion});
+  $('service-dialog').close(); await refresh(true); toast('Service saved. Run a check to observe its health.');
  } catch(e) { $('service-form-error').textContent=e.message; $('service-form-error').hidden=false; }
  finally {button.disabled=false;}
 });
@@ -136,14 +167,16 @@ document.addEventListener('click',async event=>{
  if(d.reliabilityHistory) openReliabilityHistory(d.reliabilityHistory);
  if(d.latency) openLatencyObjective(d.latency);
  if(d.objective) openObjective(d.objective);
+ if(d.inspect) openInspector(d.inspect);
+ if(d.watch) toggleWatch(d.watch);
  if(d.edit) openService(d.edit);
  if(d.check) await change('/api/checks','POST',{service_ids:[d.check]});
  if(d.toggle) {
   const s=model.services.find(s=>s.id===d.toggle);
   const payload=Object.fromEntries(['name','group','type','target','timeout','expected_status','enabled'].map(k=>[k,s[k]])); payload.enabled=!s.enabled;
-  await change(`/api/services/${s.id}`,'PATCH',payload);
+  await change(`/api/services/${s.id}`,'PATCH',payload,{version:s.version});
  }
- if(d.delete) {deleting=d.delete; $('delete-description').textContent=`Remove ${model.services.find(s=>s.id===deleting).name} from this workspace?`; $('delete-dialog').showModal();}
+ if(d.delete) {deleting=d.delete;deletingVersion=model.services.find(s=>s.id===deleting)?.version; $('delete-description').textContent=`Remove ${model.services.find(s=>s.id===deleting).name} from this workspace?`; $('delete-dialog').showModal();}
  if(d.run) {
   const r=model.runs.find(r=>r.id===d.run);
   $('run-details').innerHTML=`<div class="run-detail-summary">${badge(r.state)} <span>${date(r.started_at)}</span></div>${r.error ? `<p>${esc(r.error)}</p>` : ''}${r.report ? `<p>${r.report.summary.healthy} healthy · ${r.report.summary.warning} warnings</p><div class="table-wrap"><table><thead><tr><th>Service</th><th>Status</th><th>Observation</th><th>Duration</th></tr></thead><tbody>${r.report.services.map(s=>`<tr><td>${esc(s.name)}</td><td>${badge(s.status)}</td><td>${esc(s.detail.status)}${s.detail.http_status ? ` · HTTP ${esc(s.detail.http_status)}` : ''}</td><td>${duration(s.detail.duration_ms)}</td></tr>`).join('')}</tbody></table></div>` : '<p>The run has no completed report yet.</p>'}`;
@@ -155,7 +188,7 @@ document.addEventListener('click',async event=>{
   catch(e){toast(e.message,true); button.disabled=false;button.textContent='Verify integrity';}
  }
 });
-$('confirm-delete').onclick=async()=>{if(await change(`/api/services/${deleting}`,'DELETE')) {$('delete-dialog').close();toast('Service removed. Previous check history was kept.');}};
+$('confirm-delete').onclick=async()=>{if(await change(`/api/services/${deleting}`,'DELETE',undefined,{version:deletingVersion})) {$('delete-dialog').close();toast('Service removed. Previous check history was kept.');}};
 $('sample-log').onclick=()=>{
  const timestamp=new Date().toISOString(); $('log-input').value=['request timed out after 3 seconds','request timed out after 3 seconds','database connection refused','worker started'].map((message,i)=>JSON.stringify({timestamp,level:i===3 ? 'INFO' : 'ERROR',message})).join('\n');
 };
@@ -495,8 +528,8 @@ $('density-toggle').onclick=()=>{const compact=!document.body.classList.contains
 $('service-status').onchange=renderServices;$('service-sort').onchange=renderServices;
 $('command-open').onclick=openCommandMenu;$('command-input').oninput=renderCommands;
 $('mobile-menu').onclick=()=>{const open=document.body.classList.toggle('navigation-open');$('mobile-menu').setAttribute('aria-expanded',String(open));$('mobile-menu').setAttribute('aria-label',open?'Close navigation':'Open navigation');if(open)$('workspace-navigation').querySelector('button.active')?.focus();};
-$('attention-items').onclick=event=>{const button=event.target.closest('[data-attention]');if(!button)return;if(button.dataset.destination==='services'){$('service-search').value='';$('group-filter').value='';$('service-status').value=button.dataset.attention;renderServices();}else{$('incident-filter').value='active';renderIncidents();}location.hash=button.dataset.destination;};
-$('command-results').onclick=event=>{const button=event.target.closest('button');if(!button)return;$('command-dialog').close();if(button.dataset.commandView)location.hash=button.dataset.commandView;if(button.dataset.commandService)openService(button.dataset.commandService);closeMobileNavigation();};
+$('attention-items').onclick=event=>{const button=event.target.closest('[data-attention]');if(!button)return;if(button.dataset.destination==='services'){watchOnly=false;$('service-search').value='';$('group-filter').value='';$('service-status').value=button.dataset.attention;renderServices();}else{$('incident-filter').value='active';renderIncidents();}location.hash=button.dataset.destination;};
+$('command-results').onclick=event=>{const button=event.target.closest('button');if(!button)return;$('command-dialog').close();if(button.dataset.commandView)location.hash=button.dataset.commandView;if(button.dataset.commandService)openInspector(button.dataset.commandService);closeMobileNavigation();};
 $('command-dialog').addEventListener('keydown',event=>{
  if(event.key==='Escape'){event.preventDefault();event.stopPropagation();$('command-dialog').close();return;}
  if(!['ArrowDown','ArrowUp','Enter'].includes(event.key))return;
@@ -506,3 +539,86 @@ $('command-dialog').addEventListener('keydown',event=>{
  event.preventDefault();buttons[(index+(event.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length].focus();
 });
 document.addEventListener('keydown',event=>{if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){event.preventDefault();openCommandMenu();}if(event.key==='Escape')closeMobileNavigation();});
+
+// Versioned, bounded browser preferences. Never trust localStorage shape.
+function readFrontendPrefs(){
+ const emptyPrefs={version:1,watchlist:[],views:[]};
+ try{
+  const raw=localStorage.getItem('signaldesk-workspace-v1');if(!raw)return emptyPrefs;
+  if(raw.length>30000)return emptyPrefs;
+  const value=JSON.parse(raw);if(value?.version!==1)return emptyPrefs;
+  const watchlist=Array.isArray(value.watchlist)?[...new Set(value.watchlist.filter(id=>typeof id==='string'&&/^[a-f0-9]{32}$/.test(id)))].slice(0,50):[];
+  const views=Array.isArray(value.views)?value.views.filter(view=>view&&typeof view.id==='string'&&/^[a-f0-9-]{36}$/.test(view.id)&&typeof view.name==='string'&&view.name.trim()&&view.name.length<=40&&typeof view.search==='string'&&view.search.length<=2048&&typeof view.group==='string'&&view.group.length<=64&&['all','warning','healthy','unchecked','paused','maintenance'].includes(view.status)&&['attention','name','duration'].includes(view.sort)&&typeof view.watchOnly==='boolean').slice(0,8):[];
+  return {version:1,watchlist,views};
+ }catch{return emptyPrefs;}
+}
+function persistFrontendPrefs(next){
+ try{localStorage.setItem('signaldesk-workspace-v1',JSON.stringify(next));frontendPrefs=next;$('view-storage-status').hidden=true;return true;}
+ catch{$('view-storage-status').textContent='Browser storage is unavailable. Your saved views and watchlist were not changed.';$('view-storage-status').hidden=false;return false;}
+}
+function toggleWatch(identity){
+ if(!model?.services.some(s=>s.id===identity))return;
+ const watchlist=frontendPrefs.watchlist.includes(identity)?frontendPrefs.watchlist.filter(id=>id!==identity):[...frontendPrefs.watchlist.filter(id=>model.services.some(s=>s.id===id)),identity];
+ if(persistFrontendPrefs({...frontendPrefs,watchlist})){renderServices();$('overview-service-table').innerHTML=serviceTable(model.services.slice(0,5),true);if($('service-inspector').open&&inspectorIdentity===identity)renderInspectorWatch();}
+}
+function renderSavedViews(){
+ $('saved-service-views').innerHTML=frontendPrefs.views.length?frontendPrefs.views.map(view=>`<span class="saved-view-chip"><button data-apply-view="${view.id}">${esc(view.name)}</button><button data-remove-view="${view.id}" aria-label="Remove saved view ${esc(view.name)}">×</button></span>`).join(''):'<span class="saved-views-empty">Save a filter combination to return to it later. Up to 8 views, stored in this browser.</span>';
+}
+function resetServiceView(){watchOnly=false;$('service-search').value='';$('group-filter').value='';$('service-status').value='all';$('service-sort').value='attention';renderServices();}
+$('watch-filter').onclick=()=>{watchOnly=!watchOnly;renderServices();};
+$('reset-service-view').onclick=resetServiceView;
+$('save-view-open').onclick=()=>{$('save-view-form').reset();$('saved-view-error').hidden=true;$('save-view-dialog').showModal();};
+$('save-view-form').onsubmit=event=>{
+ event.preventDefault();const name=$('saved-view-name').value.trim();
+ const fail=message=>{$('saved-view-error').textContent=message;$('saved-view-error').hidden=false;};
+ if(!name||name.length>40)return fail('Enter a view name of 1–40 characters.');
+ if(frontendPrefs.views.length>=8)return fail('Eight views are saved. Remove one before adding another.');
+ if(frontendPrefs.views.some(view=>view.name.toLowerCase()===name.toLowerCase()))return fail('A view with this name already exists. Choose another name.');
+ const view={id:crypto.randomUUID(),name,search:$('service-search').value.slice(0,2048),group:$('group-filter').value,status:$('service-status').value,sort:$('service-sort').value,watchOnly};
+ if(persistFrontendPrefs({...frontendPrefs,views:[...frontendPrefs.views,view]})){$('save-view-dialog').close();renderSavedViews();toast('Service view saved in this browser.');}else fail('Could not save this view. Browser storage is unavailable.');
+};
+$('saved-service-views').onclick=event=>{
+ const button=event.target.closest('button');if(!button)return;
+ if(button.dataset.removeView){if(persistFrontendPrefs({...frontendPrefs,views:frontendPrefs.views.filter(view=>view.id!==button.dataset.removeView)}))renderSavedViews();return;}
+ const view=frontendPrefs.views.find(item=>item.id===button.dataset.applyView);if(!view)return;
+ $('service-search').value=view.search;
+ if(view.group&&![...$('group-filter').options].some(option=>option.value===view.group))$('group-filter').insertAdjacentHTML('beforeend',`<option value="${esc(view.group)}">${esc(view.group)} (not available)</option>`);
+ $('group-filter').value=view.group;$('service-status').value=view.status;$('service-sort').value=view.sort;watchOnly=view.watchOnly;renderServices();toast(`Applied view: ${view.name}`);
+};
+function renderInspectorWatch(){const watched=frontendPrefs.watchlist.includes(inspectorIdentity);const button=$('inspector-watch');if(button){button.textContent=watched?'★ Watching':'☆ Add to watchlist';button.setAttribute('aria-pressed',String(watched));}}
+async function openInspector(identity){
+ const service=model?.services.find(item=>item.id===identity);if(!service){toast('This service is no longer available.',true);return;}
+ inspectorIdentity=identity;const generation=++inspectorGeneration;
+ $('inspector-title').textContent=service.name;$('inspector-content').innerHTML='<div class="inspector-loading" role="status">Loading service evidence…</div>';
+ if(!$('service-inspector').open)$('service-inspector').showModal();
+ try{
+  const history=await api(`/api/reliability/${identity}`);
+  if(generation!==inspectorGeneration||!$('service-inspector').open)return;
+  const current=model.services.find(item=>item.id===identity);
+  if(!current)throw new Error('This service was removed. Close the inspector and refresh the workspace.');
+  if(current.revision!==service.revision||current.maintenance_version!==service.maintenance_version)throw new Error('The configuration changed while loading. Refresh the inspector.');
+  const incidents=model.incidents.filter(item=>item.service_id===identity&&item.state!=='resolved');
+  const objective=history.service;
+  $('inspector-content').innerHTML=`<div class="inspector-summary"><div>${badge(serviceState(current))}<span class="subtle-tag">${esc(current.group)}</span><span class="subtle-tag">${esc(current.type.toUpperCase())}</span></div><p class="inspector-target">${esc(current.target)}</p><p class="small-note left">Snapshot loaded ${esc(date(history.as_of))}. Last probe: ${esc(date(current.checked_at))}. Refresh to update this inspector.</p></div><div class="inspector-actions"><button class="button secondary" id="inspector-watch" data-inspector-action="watch"></button><button class="button primary" data-inspector-action="check" ${!current.enabled||current.maintenance||model.active_run?'disabled':''}>Check this service</button><button class="button secondary" data-inspector-action="refresh">Refresh</button><button class="text-button" data-inspector-action="edit">Edit configuration</button></div><div class="inspector-stats"><article><span>Current-window observations</span><strong>${history.observations.length}</strong><small>${objective.window_hours}-hour window · current configuration</small></article><article><span>P95 probe duration</span><strong>${duration(history.p95_probe_ms)}</strong><small>${history.timed_samples} timed observations</small></article><article><span>Active incidents</span><strong>${incidents.length}</strong><small>Local ownership and response</small></article></div>${current.maintenance?'<div class="notice info">Maintenance is active. New checks skip this service; an open incident can still require attention.</div>':''}<section class="inspector-section"><div class="panel-heading"><div><h3>Observation timeline</h3><p>Oldest to newest · twelve equal time buckets. Hatched cells have no evidence.</p></div></div><div class="inspector-timeline" role="list" aria-label="Service observation timeline">${history.buckets.map(bucket=>`<div role="listitem" class="timeline-cell ${bucket.samples?(bucket.healthy_percent===100?'observed-healthy':'observed-warning'):'evidence-gap'}" title="${esc(date(bucket.start))} – ${esc(date(bucket.end))}: ${bucket.samples?`${bucket.healthy_percent}% healthy / ${bucket.samples} observations`:'No observations'}"><strong>${bucket.samples?`${Math.round(bucket.healthy_percent)}%`:'—'}</strong><span>${bucket.samples} checks</span></div>`).join('')}</div><p class="small-note left inspector-caption">${esc(date(history.buckets[0].start))} → ${esc(date(history.buckets[11].end))}. Sampled checks, not continuous uptime.</p></section><section class="inspector-section"><div class="panel-heading"><div><h3>Response workspace</h3><p>Active incidents for this service.</p></div></div>${incidents.length?incidents.map(incident=>`<button class="inspector-incident" data-inspector-incident="${incident.id}"><span>${badge(incident.state)}<strong>${esc(incident.owner||'Unassigned')}</strong><small>Opened ${esc(date(incident.opened_at))}</small></span><span aria-hidden="true">↗</span></button>`).join(''):'<p class="inspector-caption muted">No active incident is recorded for this service.</p>'}</section><section class="inspector-section"><div class="panel-heading"><div><h3>Latest observations</h3><p>Up to eight retained checks in the selected reliability window.</p></div></div>${history.observations.length?`<div class="table-wrap"><table><thead><tr><th>Finished</th><th>Status</th><th>Duration</th><th>Trigger</th></tr></thead><tbody>${history.observations.slice(0,8).map(item=>`<tr><td>${esc(date(item.finished_at))}</td><td>${badge(item.status)}</td><td>${duration(item.duration_ms)}</td><td>${esc(item.source)}</td></tr>`).join('')}</tbody></table></div>`:empty('No evidence in this window','Run a check or review the reliability lookback settings. Older observations may be outside the window.')}</section><div class="inspector-footer"><button class="text-button" data-inspector-action="history">Open full reliability history ↗</button><span class="muted">Revision ${current.revision}</span></div>`;
+  renderInspectorWatch();
+ }catch(error){if(generation===inspectorGeneration&&$('service-inspector').open)$('inspector-content').innerHTML=`<div class="inspector-loading"><p role="alert">${esc(error.message)}</p><button class="button secondary" data-inspector-action="refresh">Retry</button></div>`;}
+}
+$('service-inspector').addEventListener('close',()=>{inspectorGeneration++;inspectorIdentity=null;});
+$('inspector-content').onclick=async event=>{
+ const button=event.target.closest('button');if(!button)return;const identity=inspectorIdentity;
+ if(button.dataset.inspectorIncident){const id=button.dataset.inspectorIncident;$('service-inspector').close();openIncident(id);return;}
+ const action=button.dataset.inspectorAction;
+ if(action==='watch')toggleWatch(identity);
+ if(action==='refresh'){if(await refresh(true))openInspector(identity);}
+ if(action==='edit'||action==='history'){$('service-inspector').close();if(action==='edit')openService(identity);else openReliabilityHistory(identity);}
+ if(action==='check'){button.disabled=true;const result=await change('/api/checks','POST',{service_ids:[identity]});if(result)toast('Service check queued. Refresh this inspector after it finishes.');else button.disabled=false;}
+};
+
+function renderAbout(){
+ if(!model)return;
+ $('about-services').textContent=String(model.services.length);
+ $('about-incidents').textContent=String(model.incidents.filter(item=>item.state!=='resolved').length);
+ $('about-runner').textContent=model.active_run?'A check is in progress':model.summary.monitoring?'Idle · ready for checks':'Idle · no eligible services';
+ $('about-schedule').textContent=model.schedule.enabled?`Every ${model.schedule.interval_seconds} seconds`:'Stopped · manual checks available';
+ $('about-data-status').textContent=`Last workspace refresh: ${new Date().toLocaleTimeString()}.`;
+}

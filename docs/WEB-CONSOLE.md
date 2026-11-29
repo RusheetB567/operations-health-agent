@@ -96,6 +96,30 @@ Open Change history to review service and availability/latency objective edits. 
 
 ## Workspace navigation and service discovery
 
-Use **Search workspace** or **Ctrl+K / Cmd+K** to find pages and local services. Arrow keys move between results, Enter opens a result and Escape closes search. Service results open the existing edit form without saving changes.
+Use **Search workspace** or **Ctrl+K / Cmd+K** to find pages and local services. Arrow keys move between results, Enter opens a result and Escape closes search. Service results open the service inspector. Use Edit configuration inside the inspector when you want to change a service.
 
 The overview attention queue links to active incidents, warning services or services awaiting their first observation. The service directory supports combined search/group/status filters and sorting by attention, name or slowest recorded probe. Filtering is a view preference; it does not change which services **Run checks** monitors. Compact view reduces table row spacing and is saved in this browser. On narrow screens, use the navigation menu to switch pages. Connection status reflects the latest workspace refresh.
+
+## Service inspector, watchlist and saved views
+
+Click a service name or **Inspect** to open its workspace. The drawer combines its latest known probe status, target, current-window observation count, P95 probe duration, twelve-bucket evidence timeline, active incident links and eight latest observations. Blank timeline cells mean no evidence. Status and evidence timestamps are shown; use **Refresh** to reload the snapshot. **Check this service** queues one real probe; refresh after it finishes. Check availability follows existing pause, maintenance and active-run rules. Full history, incident response and configuration editing open their existing workflows.
+
+Star a service to add it to your watchlist. **Watchlist only** combines with the existing search, group, status and sort controls. **Save this view** stores that combination under a name; select the resulting chip to reapply it. Up to eight views are supported; duplicate names are rejected. Use the chip's remove button to delete a view, and **Reset filters** to return to the full directory. Missing groups remain explicit empty filters rather than silently expanding to every service.
+
+Preferences belong to this browser and origin, not your account. Changing ports or browsers uses separate browser storage. Views store the search text you entered, so avoid putting credentials in searches. Watchlists do not affect scheduling or which services Run checks monitors. Unavailable browser storage shows an error without claiming a save succeeded.
+
+Run browser-preference boundary tests with `node --test tests/test_frontend_preferences.js` (Node.js with its built-in test runner). No npm install is required. See [6.4 report](DAY-6.4-REPORT.md).
+
+## Concurrent edits and request recovery
+
+The UI remembers the service version when opening an edit or removal dialog. If another tab changes configuration or enabled state first, the old operation is rejected rather than overwriting that change. Close and reopen the dialog, review the current settings and try again. The same check protects pause/enable actions. Service versions are independent of probe revisions.
+
+Requests have a 30-second browser deadline. If a write loses its connection or times out, refresh and inspect its result before repeating it: the server may already have completed the operation. Writes are never automatically retried. Workspace polling shares pending refreshes, and successful mutations request a fresh snapshot after any older refresh completes. Malformed or incomplete snapshots preserve the last usable model and show a connection error.
+
+Run `node --test tests/test_frontend_preferences.js tests/test_frontend_requests.js` to check frontend preference and request boundaries. The checks workflow now runs these alongside JavaScript syntax validation in a separate frontend job. See [Day 6.5](DAY-6.5-REPORT.md).
+
+## About SignalDesk
+
+Open **About SignalDesk** from the navigation, command search or the `#about` URL. The page explains the service-check-to-incident workflow, the investigation tools, background refreshes and schedules, local database/browser storage and report handling. Expand its questions for guidance on sampled health, missing evidence, open incidents, timeouts, edit conflicts and root-cause limitations.
+
+The workspace summary uses the existing overview data for configured services, active incidents, runner state and schedule state. Its refresh time is shown; a failed connection labels previously loaded figures as stale. The explanatory content remains readable without a successful overview request. Page actions lead to the existing services, history, incident and reliability screens.
