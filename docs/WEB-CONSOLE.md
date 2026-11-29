@@ -93,3 +93,9 @@ Filter the reliability review, choose Export this review, preview Markdown or JS
 ## Configuration change history
 
 Open Change history to review service and availability/latency objective edits. Refresh after a change, search the loaded records or load older pages. The latest 1,000 records survive restarts; records begin when this feature is installed. Endpoint addresses and notes are excluded, while names and groups remain visible. Endpoint edits increment the displayed revision. This local record has no authenticated actor attribution or tamper protection. See [Day 6](DAY-SIX-REPORT.md).
+
+## Workspace navigation and service discovery
+
+Use **Search workspace** or **Ctrl+K / Cmd+K** to find pages and local services. Arrow keys move between results, Enter opens a result and Escape closes search. Service results open the existing edit form without saving changes.
+
+The overview attention queue links to active incidents, warning services or services awaiting their first observation. The service directory supports combined search/group/status filters and sorting by attention, name or slowest recorded probe. Filtering is a view preference; it does not change which services **Run checks** monitors. Compact view reduces table row spacing and is saved in this browser. On narrow screens, use the navigation menu to switch pages. Connection status reflects the latest workspace refresh.
