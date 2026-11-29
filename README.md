@@ -106,3 +106,5 @@ Read [the Day 4 wrap-up](docs/DAY-FOUR-WRAP-UP.md) for the completed SignalDesk 
 SignalDesk now includes [service reliability objectives](docs/DAY-FIVE-REPORT.md): configure sampled-check targets and distinguish insufficient evidence from target misses.
 
 The [Day 5 wrap-up](docs/DAY-FIVE-WRAP-UP.md) covers objectives, observation history, evidence gaps and descriptive reliability trends.
+
+The [Day 6 report](docs/DAY-SIX-REPORT.md) introduces persistent configuration change history for service and reliability objective edits.

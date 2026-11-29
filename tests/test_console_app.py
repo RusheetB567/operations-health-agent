@@ -1244,5 +1244,109 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(len(self.state.objective_plans),8)
 
 
+
+    def test_change_history_service_lifecycle_and_redaction(self):
+        identity=self.state.save_service(self.service())["id"]
+        self.state.save_service({**self.service(),"enabled":False},identity)
+        self.state.delete_service(identity)
+        items=self.request('/api/changes')[1]['items']
+        self.assertEqual([item['kind'] for item in items],['service.delete','service.update','service.insert'])
+        self.assertEqual(items[1]['before_value']['enabled'],1)
+        self.assertEqual(items[1]['after_value']['enabled'],0)
+        self.assertNotIn(self.service()['target'],json.dumps(items))
+        self.assertEqual(items[0]['service_name'],'test-api')
+
+    def test_change_history_noops_and_failed_writes_are_absent(self):
+        identity=self.state.save_service(self.service())["id"]
+        self.state.save_service(self.service(),identity)
+        with self.assertRaises(RequestError):
+            self.state.save_service(self.service())
+        self.assertEqual(len(self.state.change_history()['items']),1)
+        with self.assertRaises(RuntimeError):
+            with self.state.db() as db:
+                db.execute("UPDATE services SET enabled=0 WHERE id=?",(identity,))
+                raise RuntimeError('rollback')
+        self.assertEqual(len(self.state.change_history()['items']),1)
+        self.assertTrue(self.state.services()[0]['enabled'])
+
+    def test_change_history_bulk_is_atomic_and_noops_are_absent(self):
+        first=self.state.save_service(self.service())["id"]
+        second=self.state.save_service({**self.service(),"name":"second-api"})["id"]
+        payload={"service_ids":[first,second],"objective":{"target_percent":95,"window_hours":24,"min_samples":5}}
+        plan=self.state.preview_bulk_objectives(payload)
+        self.assertEqual(len(self.state.change_history()['items']),2)
+        with self.state.db() as db:
+            db.execute(f"CREATE TRIGGER fail_history_bulk BEFORE INSERT ON objectives WHEN NEW.service_id='{second}' BEGIN SELECT RAISE(ABORT,'failure'); END")
+        self.assertEqual(self.request(f'/api/objectives/{plan["plan_id"]}/apply','POST',{})[0],500)
+        self.assertEqual(len(self.state.change_history()['items']),2)
+        with self.state.db() as db:
+            db.execute("DROP TRIGGER fail_history_bulk")
+        self.state.apply_bulk_objectives(plan['plan_id'],{})
+        self.assertEqual(len(self.state.change_history()['items']),4)
+        self.state.save_objective(first,payload['objective'])
+        self.assertEqual(len(self.state.change_history()['items']),4)
+
+    def test_change_history_survives_restart_without_backfill(self):
+        self.state.save_service(self.service())
+        before=self.state.change_history()['items']
+        other=ConsoleState(self.root)
+        try:
+            self.assertEqual(other.change_history()['items'],before)
+        finally:
+            other.close()
+
+    def test_change_history_pagination_retention_and_cursor_validation(self):
+        identity=self.state.save_service(self.service())["id"]
+        with self.state.db() as db:
+            for index in range(1005):
+                db.execute("UPDATE services SET timeout=? WHERE id=?",(1+index%2,identity))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM configuration_changes').fetchone()[0],1000)
+        seen=[]; cursor=None
+        while True:
+            result=self.state.change_history(cursor)
+            seen.extend(item['id'] for item in result['items'])
+            cursor=result['next_cursor']
+            if cursor is None: break
+        self.assertEqual(len(seen),1000)
+        self.assertEqual(seen,sorted(set(seen),reverse=True))
+        for query in ('?before=0','?before=-1','?before=','?before=1&before=2','?other=1','?before=999999999999999999999'):
+            self.assertEqual(self.request('/api/changes'+query)[0],400)
+        self.assertEqual(self.request('/api/changes?before=1')[1]['items'],[])
+
+    def test_change_history_endpoint_change_only_records_revision(self):
+        identity=self.state.save_service(self.service())["id"]
+        self.state.save_service({**self.service(),"target":"http://127.0.0.1:5555/private-secret"},identity)
+        entry=self.state.change_history()['items'][0]
+        self.assertEqual(entry['after_value']['revision'],2)
+        self.assertNotIn('secret',json.dumps(entry))
+        self.assertNotIn('target',entry['after_value'])
+
+
+    def test_change_history_latency_changes(self):
+        identity=self.state.save_service(self.service())["id"]
+        payload={"enabled":True,"threshold_ms":1000,"target_percent":95}
+        self.state.save_latency_objective(identity,payload)
+        self.state.save_latency_objective(identity,{**payload,"enabled":False})
+        items=self.state.change_history()['items']
+        self.assertEqual([item['kind'] for item in items[:2]],['latency.update','latency.insert'])
+        self.assertEqual(items[0]['before_value']['enabled'],1)
+        self.assertEqual(items[0]['after_value']['enabled'],0)
+
+    def test_change_history_legacy_database_has_no_invented_events(self):
+        with self.state.db() as db:
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'history_%'").fetchall():
+                db.execute('DROP TRIGGER '+row['name'])
+            db.execute('DROP TABLE configuration_changes')
+        self.state.save_service(self.service())
+        upgraded=ConsoleState(self.root)
+        try:
+            self.assertEqual(upgraded.change_history()['items'],[])
+            self.assertEqual(len(upgraded.services()),1)
+            upgraded.save_service({**self.service(),"name":"after-upgrade"})
+            self.assertEqual(len(upgraded.change_history()['items']),1)
+        finally:
+            upgraded.close()
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -2,12 +2,14 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let changeItems=[], changeCursor=null, changeBusy=false;
 let model = null, editing = null, deleting = null, loading = false, toastTimer;
 const titles = {
- reliability: ['RELIABILITY OVER TIME', 'Turn observations into objectives.', 'Understand sampled health, evidence coverage and your failure allowance.', 'Reliability'],
- incidents: ['RESPOND WITH CONTEXT', 'Give every failure a clear next step.', 'Acknowledge failures, record your investigation and verify recovery.', 'Incidents'],
- overview: ['YOUR OPERATIONS, IN ONE PLACE', 'A clearer view of your services.', 'Check what’s running. Understand what isn’t. Keep the evidence.', 'Overview'],
- services: ['YOUR SERVICE LANDSCAPE', 'Every endpoint, accounted for.', 'Connect, pause and check the services running on this device.', 'Services'],
+ changes: ['WORKSPACE / CONTEXT', 'Configuration history', 'Review local service and reliability objective edits before investigating a failure.', 'Change history'],
+ reliability: ['WORKSPACE / RELIABILITY', 'Reliability intelligence', 'Understand sampled health, evidence coverage and your failure allowance.', 'Reliability'],
+ incidents: ['WORKSPACE / RESPONSE', 'Incident workspace', 'Acknowledge failures, record your investigation and verify recovery.', 'Incidents'],
+ overview: ['WORKSPACE / OVERVIEW', 'Operations overview', 'Service health, active incidents and the context to take action.', 'Overview'],
+ services: ['WORKSPACE / SERVICES', 'Service directory', 'Monitor, organise and manage the services on this device.', 'Services'],
  runs: ['OBSERVATION HISTORY', 'Know what changed.', 'Inspect completed checks and compare the observations over time.', 'Check history'],
  triage: ['FROM NOISE TO SIGNAL', 'Find the pattern in your logs.', 'Summarise errors locally without retaining raw messages.', 'Log triage'],
  evidence: ['KEEP THE CONTEXT', 'Evidence you can inspect.', 'Review existing investigation packs and verify their integrity.', 'Evidence library']
@@ -34,16 +36,21 @@ function runTable(items) {
  if (!items.length) return empty('Your check history starts here', 'Run a check to save an observation.');
  return `<div class="table-wrap"><table><thead><tr><th>Started</th><th>State</th><th>Trigger</th><th>Healthy / total</th><th>Actions</th></tr></thead><tbody>${items.map(r => `<tr><td>${date(r.started_at)}</td><td>${badge(r.state)}</td><td>${esc(r.source || 'manual')}</td><td>${r.report ? `${r.report.summary.healthy} / ${r.report.summary.total}` : '—'}</td><td><button class="text-button" data-run="${r.id}">View details</button></td></tr>`).join('')}</tbody></table></div>`;
 }
+const serviceState=s=>!s.enabled?'paused':s.maintenance?'maintenance':s.last?.status||'unchecked';
 function renderServices() {
  if (!model) return;
  const search=$('service-search').value.toLowerCase(), group=$('group-filter').value;
- const items=model.services.filter(s => (!group || s.group===group) && `${s.name} ${s.target}`.toLowerCase().includes(search));
- $('service-table').innerHTML=serviceTable(items);
+ const status=$('service-status').value, sort=$('service-sort').value;
+ const items=model.services.filter(s => (!group || s.group===group) && (status==='all'||serviceState(s)===status) && `${s.name} ${s.target} ${s.group}`.toLowerCase().includes(search));
+ const priority={warning:0,unchecked:1,healthy:2,maintenance:3,paused:4};
+ items.sort((a,b)=> (sort==='duration' ? (b.last?.detail?.duration_ms??-1)-(a.last?.detail?.duration_ms??-1) : sort==='attention' ? (priority[serviceState(a)]??5)-(priority[serviceState(b)]??5) : 0) || a.name.localeCompare(b.name));
+ $('service-table').innerHTML=items.length ? serviceTable(items) : model.services.length ? empty('No services match these filters', 'Try another status, group or search term.') : serviceTable(items);
  $('service-count-label').textContent=`${items.length} of ${model.services.length} services`;
 }
 function render() {
  const {summary:s,services,runs,host,lab}=model;
  renderIncidents();
+ renderAttention();
  renderSchedule();
  renderMaintenance();
  renderRunChoices();
@@ -76,8 +83,8 @@ function render() {
 async function refresh() {
  if (loading) return;
  loading=true;
- try { model=await api('/api/overview'); render(); $('connection-error').hidden=true; }
- catch(error) { $('connection-error').textContent=`Connection interrupted. ${error.message}`; $('connection-error').hidden=false; }
+ try { model=await api('/api/overview'); render(); $('connection-error').hidden=true; $('connection-status').classList.remove('disconnected'); $('connection-label').textContent='Connected'; }
+ catch(error) { $('connection-status').classList.add('disconnected'); $('connection-label').textContent='Disconnected'; $('connection-error').textContent=`Connection interrupted. ${error.message}`; $('connection-error').hidden=false; }
  finally { loading=false; }
 }
 async function change(path,method,body) {
@@ -89,6 +96,7 @@ function navigate() {
  document.querySelectorAll('.page').forEach(p=>p.hidden=p.id!==`page-${view}`);
  document.querySelectorAll('[data-view]').forEach(b=>{b.classList.toggle('active',b.dataset.view===view); b.setAttribute('aria-current',b.dataset.view===view ? 'page' : 'false');});
  const t=titles[view]; ['page-eyebrow','page-title','page-subtitle','breadcrumb-label'].forEach((id,i)=>$(id).textContent=t[i]);
+ if(view==='changes') loadChanges();
  if(view==='reliability') loadReliability();
  if(view==='evidence') loadEvidence();
  if(view==='triage') api('/api/triage/latest').then(r=>renderTriage(r.summary)).catch(e=>toast(e.message,true));
@@ -120,7 +128,7 @@ $('service-search').oninput=renderServices; $('group-filter').onchange=renderSer
 document.addEventListener('click',async event=>{
  const button=event.target.closest('button'); if(!button) return;
  const d=button.dataset;
- if(d.view || d.go) location.hash=d.view || d.go;
+ if(d.view || d.go) {location.hash=d.view || d.go;closeMobileNavigation();}
  if(d.close) $(d.close).close();
  if(d.incident) openIncident(d.incident);
  if(d.maintenance) openMaintenance(d.maintenance);
@@ -434,3 +442,67 @@ window.addEventListener('hashchange',navigate);
 navigate();refresh();
 setInterval(()=>{if(!document.hidden)refresh();},2000);
 
+
+function renderChanges() {
+ const query=$('change-search').value.toLowerCase();
+ const items=changeItems.filter(item=>JSON.stringify(item).toLowerCase().includes(query));
+ $('change-count').textContent=`${items.length} matching entries / ${changeItems.length} loaded`;
+ const values=value=>value===null?'—':Object.entries(value).map(([key,val])=>`${key}: ${val}`).join(' · ');
+ $('change-table').innerHTML=items.length?`<div class="table-wrap"><table><thead><tr><th>When</th><th>Service</th><th>Action</th><th>Before</th><th>After</th></tr></thead><tbody>${items.map(item=>`<tr><td>${esc(date(item.created_at))}</td><td>${esc(item.service_name)}</td><td>${esc(item.kind)}</td><td>${esc(values(item.before_value))}</td><td>${esc(values(item.after_value))}</td></tr>`).join('')}</tbody></table></div>`:empty('No matching changes', 'Service and objective edits appear here after they are saved.');
+ $('change-more').hidden=changeCursor===null;
+}
+async function loadChanges(older=false) {
+ if(changeBusy)return;
+ changeBusy=true;$('change-refresh').disabled=true;$('change-more').disabled=true;
+ try {
+  const result=await api('/api/changes'+(older&&changeCursor?`?before=${changeCursor}`:''));
+  changeItems=older?[...changeItems,...result.items]:result.items;changeCursor=result.next_cursor;renderChanges();
+ } catch(error){toast(error.message,true);}
+ finally{changeBusy=false;$('change-refresh').disabled=false;$('change-more').disabled=false;}
+}
+$('change-search').addEventListener('input',renderChanges);
+$('change-refresh').addEventListener('click',()=>loadChanges());
+$('change-more').addEventListener('click',()=>loadChanges(true));
+
+// Workspace navigation, preferences and service discovery stay on this device.
+function renderAttention() {
+ if(!model)return;
+ const incidents=model.incidents.filter(i=>i.state!=='resolved').length;
+ const warnings=model.services.filter(s=>serviceState(s)==='warning').length;
+ const unchecked=model.services.filter(s=>serviceState(s)==='unchecked').length;
+ $('attention-items').innerHTML=[
+  [incidents,'Active incidents','Review ownership and response','incidents','incident'],
+  [warnings,'Service warnings','Inspect the latest failed probes','services','warning'],
+  [unchecked,'Awaiting first check','Build evidence for these services','services','unchecked']
+ ].map(([count,title,description,view,filter])=>`<button class="attention-card ${count?'has-items':''}" data-attention="${filter}" data-destination="${view}"><span class="attention-number">${count}</span><span><strong>${title}</strong><small>${description}</small></span><span class="attention-arrow" aria-hidden="true">↗</span></button>`).join('');
+}
+function closeMobileNavigation(){const wasOpen=document.body.classList.contains('navigation-open');document.body.classList.remove('navigation-open');$('mobile-menu').setAttribute('aria-expanded','false');$('mobile-menu').setAttribute('aria-label','Open navigation');if(wasOpen)$('mobile-menu').focus();}
+function openCommandMenu(){
+ if(document.querySelector('dialog[open]'))return;
+ $('command-input').value='';renderCommands();$('command-dialog').showModal();$('command-input').focus();
+}
+function renderCommands(){
+ const query=$('command-input').value.trim().toLowerCase();
+ const pages=Object.entries(titles).map(([view,value])=>({label:value[3],detail:'Go to page',view}));
+ const services=(model?.services||[]).map(service=>({label:service.name,detail:`${service.group} · ${serviceState(service)}`,service:service.id}));
+ const items=[...pages,...services].filter(item=>`${item.label} ${item.detail} ${item.view||''}`.toLowerCase().includes(query)).slice(0,30);
+ $('command-count').textContent=`${items.length} result${items.length===1?'': 's'}${items.length===30?' · refine your search for more':''}`;
+ $('command-results').innerHTML=items.length?items.map(item=>`<button class="command-result" ${item.view?`data-command-view="${item.view}"`:`data-command-service="${item.service}"`}><span class="command-result-icon" aria-hidden="true">${item.view?'↗':'◈'}</span><span><strong>${esc(item.label)}</strong><small>${esc(item.detail)}</small></span><span class="command-enter" aria-hidden="true">↵</span></button>`).join(''):empty('No results found','Search for a page name, service or group.');
+}
+function applyDensity(compact){document.body.classList.toggle('compact',compact);$('density-toggle').setAttribute('aria-pressed',String(compact));$('density-toggle').textContent=compact?'Comfortable view':'Compact view';}
+try{applyDensity(localStorage.getItem('signaldesk-density')==='compact');}catch{applyDensity(false);}
+$('density-toggle').onclick=()=>{const compact=!document.body.classList.contains('compact');applyDensity(compact);try{localStorage.setItem('signaldesk-density',compact?'compact':'comfortable');}catch{toast('View changed for this session; browser storage is unavailable.');}};
+$('service-status').onchange=renderServices;$('service-sort').onchange=renderServices;
+$('command-open').onclick=openCommandMenu;$('command-input').oninput=renderCommands;
+$('mobile-menu').onclick=()=>{const open=document.body.classList.toggle('navigation-open');$('mobile-menu').setAttribute('aria-expanded',String(open));$('mobile-menu').setAttribute('aria-label',open?'Close navigation':'Open navigation');if(open)$('workspace-navigation').querySelector('button.active')?.focus();};
+$('attention-items').onclick=event=>{const button=event.target.closest('[data-attention]');if(!button)return;if(button.dataset.destination==='services'){$('service-search').value='';$('group-filter').value='';$('service-status').value=button.dataset.attention;renderServices();}else{$('incident-filter').value='active';renderIncidents();}location.hash=button.dataset.destination;};
+$('command-results').onclick=event=>{const button=event.target.closest('button');if(!button)return;$('command-dialog').close();if(button.dataset.commandView)location.hash=button.dataset.commandView;if(button.dataset.commandService)openService(button.dataset.commandService);closeMobileNavigation();};
+$('command-dialog').addEventListener('keydown',event=>{
+ if(event.key==='Escape'){event.preventDefault();event.stopPropagation();$('command-dialog').close();return;}
+ if(!['ArrowDown','ArrowUp','Enter'].includes(event.key))return;
+ const buttons=[...$('command-results').querySelectorAll('button')];if(!buttons.length)return;
+ const index=buttons.indexOf(document.activeElement);
+ if(event.key==='Enter'){if(document.activeElement===$('command-input')){event.preventDefault();buttons[0].click();}return;}
+ event.preventDefault();buttons[(index+(event.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length].focus();
+});
+document.addEventListener('keydown',event=>{if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){event.preventDefault();openCommandMenu();}if(event.key==='Escape')closeMobileNavigation();});
