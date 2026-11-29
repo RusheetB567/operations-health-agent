@@ -403,6 +403,33 @@ $('review-export-save').onclick=async()=>{
  }catch(error){$('review-export-error').textContent=error.message;$('review-export-error').hidden=false;}
  finally{if(reviewExport?.preview_id===preview)$('review-export-save').disabled=false;}
 };
+let bulkPlan=null,bulkGeneration=0;
+function resetBulkPlan() {bulkGeneration++;bulkPlan=null;$('bulk-apply').disabled=true;$('bulk-plan').replaceChildren();$('bulk-summary').textContent='';$('bulk-error').hidden=true;}
+$('bulk-objective-open').onclick=()=>{
+ resetBulkPlan();$('bulk-objective-form').reset();
+ $('bulk-group').innerHTML='<option value="">All services</option>'+[...new Set((reliabilityData?.services || []).map(s=>s.group))].sort().map(g=>`<option value="${esc(g)}">${esc(g)}</option>`).join('');
+ $('bulk-objective-dialog').showModal();
+};
+for(const id of ['bulk-group','bulk-target','bulk-window','bulk-minimum'])$(id).addEventListener('input',resetBulkPlan);
+$('bulk-objective-form').onsubmit=async event=>{
+ event.preventDefault();resetBulkPlan();const generation=bulkGeneration;$('bulk-preview').disabled=true;
+ try {
+  const ids=(reliabilityData?.services || []).filter(s=>!$('bulk-group').value || s.group===$('bulk-group').value).map(s=>s.id);
+  const plan=await api('/api/objectives/preview','POST',{service_ids:ids,objective:{target_percent:Number($('bulk-target').value),window_hours:Number($('bulk-window').value),min_samples:Number($('bulk-minimum').value)}});
+  if(generation!==bulkGeneration)return;bulkPlan=plan;
+  const describe=value=>value ? `${value.target_percent}% · ${value.window_hours}h · minimum ${value.min_samples}` : 'No saved objective';
+  $('bulk-summary').textContent=`${plan.items.length} selected · ${plan.changed} changes · preview valid for 10 minutes`;
+  $('bulk-plan').innerHTML=`<div class="table-wrap"><table><thead><tr><th>Service</th><th>Before</th><th>After</th></tr></thead><tbody>${plan.items.map(item=>`<tr><td>${esc(item.name)}</td><td>${describe(item.before)}</td><td>${describe(item.after)}${item.changed ? '' : ' · unchanged'}</td></tr>`).join('')}</tbody></table></div>`;
+  $('bulk-apply').disabled=plan.changed===0;
+ }catch(error){$('bulk-error').textContent=error.message;$('bulk-error').hidden=false;}
+ finally{$('bulk-preview').disabled=false;}
+};
+$('bulk-apply').onclick=async()=>{
+ if(!bulkPlan)return;$('bulk-apply').disabled=true;$('bulk-preview').disabled=true;
+ try {const result=await api(`/api/objectives/${bulkPlan.plan_id}/apply`,'POST',{});bulkPlan=null;$('bulk-summary').textContent=`Applied to ${result.applied} services; ${result.changed} objectives changed.`;await loadReliability();toast('Bulk objective update applied.');}
+ catch(error){bulkPlan=null;$('bulk-error').textContent=error.message;$('bulk-error').hidden=false;}
+ finally{$('bulk-preview').disabled=false;}
+};
 window.addEventListener('hashchange',navigate);
 navigate();refresh();
 setInterval(()=>{if(!document.hidden)refresh();},2000);

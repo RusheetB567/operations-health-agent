@@ -1168,5 +1168,81 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(result['summary']['services'],0)
 
 
+    def bulk_fixture(self):
+        first=self.state.save_service(self.service())['id']
+        payload=self.service();payload['name']='second-api'
+        second=self.state.save_service(payload)['id']
+        objective={'target_percent':95,'window_hours':48,'min_samples':5}
+        return first,second,objective
+
+    def test_bulk_preview_is_read_only_and_apply_is_complete(self):
+        first,second,objective=self.bulk_fixture()
+        with self.state.db() as db:
+            before='\n'.join(db.iterdump())
+        code,plan,_=self.request('/api/objectives/preview','POST',{'service_ids':[first,second],'objective':objective})
+        self.assertEqual(code,200)
+        self.assertEqual(plan['changed'],2)
+        with self.state.db() as db:
+            self.assertEqual('\n'.join(db.iterdump()),before)
+        route=f'/api/objectives/{plan["plan_id"]}/apply'
+        self.assertEqual(self.request(route,'POST',{})[0],200)
+        self.assertEqual(self.request(route,'POST',{})[0],409)
+        self.assertTrue(all(s['configured'] and s['target_percent']==95 for s in self.state.reliability()['services']))
+
+    def test_bulk_stale_objective_rejects_every_change(self):
+        first,second,objective=self.bulk_fixture()
+        plan=self.state.preview_bulk_objectives({'service_ids':[first,second],'objective':objective})
+        self.state.save_objective(second,{**objective,'target_percent':80})
+        with self.assertRaises(RequestError):
+            self.state.apply_bulk_objectives(plan['plan_id'],{})
+        with self.state.db() as db:
+            self.assertIsNone(db.execute('SELECT * FROM objectives WHERE service_id=?',(first,)).fetchone())
+            self.assertEqual(db.execute('SELECT target_percent FROM objectives WHERE service_id=?',(second,)).fetchone()[0],80)
+
+    def test_bulk_changed_or_deleted_service_invalidates_preview(self):
+        first,second,objective=self.bulk_fixture()
+        plan=self.state.preview_bulk_objectives({'service_ids':[first,second],'objective':objective})
+        payload=self.service();payload['name']='second-api';payload['group']='changed-group'
+        self.state.save_service(payload,second)
+        with self.assertRaises(RequestError):
+            self.state.apply_bulk_objectives(plan['plan_id'],{})
+        plan=self.state.preview_bulk_objectives({'service_ids':[first,second],'objective':objective})
+        self.state.delete_service(second)
+        with self.assertRaises(RequestError):
+            self.state.apply_bulk_objectives(plan['plan_id'],{})
+        self.assertFalse(self.state.reliability()['services'][0]['configured'])
+
+    def test_bulk_database_failure_rolls_back_and_preserves_retry(self):
+        first,second,objective=self.bulk_fixture()
+        plan=self.state.preview_bulk_objectives({'service_ids':[first,second],'objective':objective})
+        with self.state.db() as db:
+            db.execute(f"CREATE TRIGGER fail_second BEFORE INSERT ON objectives WHEN NEW.service_id='{second}' BEGIN SELECT RAISE(ABORT,'test failure'); END")
+        self.assertEqual(self.request(f'/api/objectives/{plan["plan_id"]}/apply','POST',{})[0],500)
+        with self.state.db() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM objectives').fetchone()[0],0)
+            db.execute('DROP TRIGGER fail_second')
+        self.assertEqual(self.state.apply_bulk_objectives(plan['plan_id'],{})['applied'],2)
+
+    def test_bulk_validation_and_request_protection(self):
+        first,second,objective=self.bulk_fixture()
+        valid={'service_ids':[first,second],'objective':objective}
+        self.assertEqual(self.request('/api/objectives/preview','POST',valid,{'X-Console-Token':''})[0],403)
+        for payload in ({**valid,'service_ids':[]},{**valid,'service_ids':[first,first]},{**valid,'service_ids':[True]},{**valid,'objective':{**objective,'target_percent':True}},{**valid,'extra':1}):
+            self.assertEqual(self.request('/api/objectives/preview','POST',payload)[0],400)
+        self.assertEqual(self.request('/api/objectives/preview','POST',{**valid,'service_ids':['missing']})[0],404)
+        plan=self.state.preview_bulk_objectives(valid)
+        self.assertEqual(self.request(f'/api/objectives/{plan["plan_id"]}/apply','POST',{}, {'X-Console-Token':''})[0],403)
+
+    def test_bulk_preview_expiry_and_bounded_cache(self):
+        first,second,objective=self.bulk_fixture()
+        payload={'service_ids':[first,second],'objective':objective}
+        plan=self.state.preview_bulk_objectives(payload)
+        self.state.objective_plans[plan['plan_id']]['expires']=time.monotonic()-1
+        self.assertEqual(self.request(f'/api/objectives/{plan["plan_id"]}/apply','POST',{})[0],410)
+        for _ in range(9):
+            self.state.preview_bulk_objectives(payload)
+        self.assertEqual(len(self.state.objective_plans),8)
+
+
 if __name__ == '__main__':
     unittest.main()

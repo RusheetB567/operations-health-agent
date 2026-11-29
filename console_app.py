@@ -102,6 +102,7 @@ class ConsoleState:
         self.demo_degraded = True
         self.evidence_verifications = {}
         self.export_previews = {}
+        self.objective_plans = {}
         with self.db() as db:
             db.executescript('''
 CREATE TABLE IF NOT EXISTS services(id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL,group_name TEXT NOT NULL,protocol TEXT NOT NULL,target TEXT NOT NULL,timeout REAL NOT NULL,expected_status INTEGER NOT NULL,enabled INTEGER NOT NULL,revision INTEGER NOT NULL,is_demo INTEGER NOT NULL,created_at TEXT NOT NULL);
@@ -459,7 +460,8 @@ CREATE TABLE IF NOT EXISTS triages(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,
                 self._incident_event(db, identity, "note", note)
         return {"updated": True}
 
-    def save_objective(self, service_id, payload):
+    @staticmethod
+    def validate_objective(payload):
         if set(payload) != {"target_percent","window_hours","min_samples"}:
             raise RequestError("Provide target_percent, window_hours and min_samples.")
         target,hours,minimum=payload["target_percent"],payload["window_hours"],payload["min_samples"]
@@ -469,11 +471,66 @@ CREATE TABLE IF NOT EXISTS triages(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,
             raise RequestError("Choose a window of 1–168 whole hours.")
         if type(minimum) is not int or not 5 <= minimum <= 200:
             raise RequestError("Choose a minimum of 5–200 observations.")
+        return target,hours,minimum
+
+    def save_objective(self, service_id, payload):
+        target,hours,minimum=self.validate_objective(payload)
         with self.db() as db:
             if not db.execute("SELECT 1 FROM services WHERE id=?",(service_id,)).fetchone():
                 raise RequestError("Service not found.",404)
             db.execute("INSERT INTO objectives VALUES(?,?,?,?) ON CONFLICT(service_id) DO UPDATE SET target_percent=excluded.target_percent,window_hours=excluded.window_hours,min_samples=excluded.min_samples",(service_id,target,hours,minimum))
         return {"saved":True}
+
+    def preview_bulk_objectives(self, payload):
+        if set(payload)!={"service_ids","objective"} or not isinstance(payload.get("objective"),dict):
+            raise RequestError("Choose services and an objective.")
+        ids=payload["service_ids"]
+        if not isinstance(ids,list) or not 1<=len(ids)<=50 or any(not isinstance(item,str) for item in ids) or len(set(ids))!=len(ids):
+            raise RequestError("Choose 1–50 distinct service IDs.")
+        target,hours,minimum=self.validate_objective(payload["objective"])
+        objective={"target_percent":target,"window_hours":hours,"min_samples":minimum}
+        with self.db() as db:
+            db.execute("BEGIN")
+            items=[]
+            for identity in ids:
+                service=db.execute("SELECT name,revision,group_name FROM services WHERE id=?",(identity,)).fetchone()
+                if not service:
+                    raise RequestError("A selected service no longer exists.",404)
+                row=db.execute("SELECT target_percent,window_hours,min_samples FROM objectives WHERE service_id=?",(identity,)).fetchone()
+                before=dict(row) if row else None
+                items.append({"id":identity,"name":service["name"],"group":service["group_name"],"revision":service["revision"],"before":before,"after":objective.copy(),"changed":before!=objective})
+            identity=uuid.uuid4().hex
+            self.objective_plans={key:value for key,value in self.objective_plans.items() if value["expires"]>time.monotonic()}
+            while len(self.objective_plans)>=8:
+                self.objective_plans.pop(next(iter(self.objective_plans)))
+            self.objective_plans[identity]={"expires":time.monotonic()+600,"items":items,"applied":False}
+        return {"plan_id":identity,"items":items,"changed":sum(item["changed"] for item in items),"expires_in_seconds":600}
+
+    def apply_bulk_objectives(self, identity, payload):
+        if payload:
+            raise RequestError("Apply the preview without extra options.")
+        with self.lock:
+            with self.db() as db:
+                plan=self.objective_plans.get(identity)
+                if not plan or plan["expires"]<=time.monotonic():
+                    raise RequestError("This preview expired. Preview the changes again.",410)
+                if plan["applied"]:
+                    raise RequestError("This preview has already been applied.",409)
+                db.execute("BEGIN IMMEDIATE")
+                # Validate the entire preview before writing any service's settings.
+                for item in plan["items"]:
+                    service=db.execute("SELECT revision FROM services WHERE id=?",(item["id"],)).fetchone()
+                    row=db.execute("SELECT target_percent,window_hours,min_samples FROM objectives WHERE service_id=?",(item["id"],)).fetchone()
+                    current=dict(row) if row else None
+                    if not service or service["revision"]!=item["revision"] or current!=item["before"]:
+                        raise RequestError("A service or objective changed since preview. Preview again; nothing was applied.",409)
+                for item in plan["items"]:
+                    after=item["after"]
+                    db.execute("INSERT INTO objectives VALUES(?,?,?,?) ON CONFLICT(service_id) DO UPDATE SET target_percent=excluded.target_percent,window_hours=excluded.window_hours,min_samples=excluded.min_samples",(item["id"],after["target_percent"],after["window_hours"],after["min_samples"]))
+            # Mark used only after the transaction committed successfully.
+            with self.lock:
+                plan["applied"]=True
+            return {"applied":len(plan["items"]),"changed":sum(item["changed"] for item in plan["items"])}
 
     def save_latency_objective(self, service_id, payload):
         if set(payload) != {"enabled","threshold_ms","target_percent"} or type(payload.get("enabled")) is not bool:
@@ -979,6 +1036,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return self.response(200,self.state.save_incident_export(path.split("/")[3],payload))
             if method == "POST" and path.startswith("/api/incidents/") and path.endswith("/export"):
                 return self.response(200,self.state.export_incident(path.split("/")[3],payload))
+            if method == "POST" and path == "/api/objectives/preview":
+                return self.response(200,self.state.preview_bulk_objectives(payload))
+            if method == "POST" and path.startswith("/api/objectives/") and path.endswith("/apply"):
+                return self.response(200,self.state.apply_bulk_objectives(path.split("/")[3],payload))
             if method == "POST" and path == "/api/reliability/export":
                 return self.response(200,self.state.export_reliability_review(payload))
             if method == "POST" and path == "/api/runs/compare":
