@@ -6,6 +6,7 @@ let changeItems=[], changeCursor=null, changeBusy=false;
 let frontendPrefs=readFrontendPrefs(), watchOnly=false, inspectorIdentity=null, inspectorGeneration=0;
 let model = null, editing = null, deleting = null, refreshFlight = null, toastTimer, editingVersion=null, editingEnabled=true, deletingVersion=null;
 const titles = {
+ about: ['WORKSPACE / ABOUT', 'About SignalDesk', 'Understand the platform, the workflow and the evidence behind each result.', 'About SignalDesk'],
  changes: ['WORKSPACE / CONTEXT', 'Configuration history', 'Review local service and reliability objective edits before investigating a failure.', 'Change history'],
  reliability: ['WORKSPACE / RELIABILITY', 'Reliability intelligence', 'Understand sampled health, evidence coverage and your failure allowance.', 'Reliability'],
  incidents: ['WORKSPACE / RESPONSE', 'Incident workspace', 'Acknowledge failures, record your investigation and verify recovery.', 'Incidents'],
@@ -95,6 +96,7 @@ function render() {
  $('run-checks-button').disabled=Boolean(model.active_run) || !s.monitoring;
  $('run-checks-button').querySelector('span').textContent=model.active_run ? 'Checking…' : 'Run checks';
  $('updated-at').textContent=`Updated ${new Date().toLocaleTimeString()}`;
+ renderAbout();
 }
 function validateOverview(value){
  const invalid=()=>{throw new Error('The workspace snapshot is incomplete. Restart the console and refresh before making changes.');};
@@ -107,7 +109,7 @@ async function refresh(force=false) {
  if(refreshFlight){const pending=refreshFlight;await pending;if(!force)return await pending;return refresh(true);}
  const task=(async()=>{
   try {const next=validateOverview(await api('/api/overview'));model=next;render();$('connection-error').hidden=true;$('connection-status').classList.remove('disconnected');$('connection-label').textContent='Connected';return true;}
-  catch(error){$('connection-status').classList.add('disconnected');$('connection-label').textContent='Disconnected';$('connection-error').textContent=`Connection interrupted. ${error.message}`;$('connection-error').hidden=false;return false;}
+  catch(error){$('connection-status').classList.add('disconnected');$('connection-label').textContent='Disconnected';$('connection-error').textContent=`Connection interrupted. ${error.message}`;$('connection-error').hidden=false;$('about-data-status').textContent='Connection unavailable. Figures, if shown, reflect the last successful workspace refresh.';return false;}
  })();
  refreshFlight=task;
  try{return await task;}finally{if(refreshFlight===task)refreshFlight=null;}
@@ -120,7 +122,10 @@ function navigate() {
  const view=Object.hasOwn(titles,location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
  document.querySelectorAll('.page').forEach(p=>p.hidden=p.id!==`page-${view}`);
  document.querySelectorAll('[data-view]').forEach(b=>{b.classList.toggle('active',b.dataset.view===view); b.setAttribute('aria-current',b.dataset.view===view ? 'page' : 'false');});
+ document.querySelector('.heading-actions').hidden=view==='about';
+ if(view==='about')window.scrollTo(0,0);
  const t=titles[view]; ['page-eyebrow','page-title','page-subtitle','breadcrumb-label'].forEach((id,i)=>$(id).textContent=t[i]);
+ window.SignalMotion?.enter(view);
  if(view==='changes') loadChanges();
  if(view==='reliability') loadReliability();
  if(view==='evidence') loadEvidence();
@@ -608,3 +613,12 @@ $('inspector-content').onclick=async event=>{
  if(action==='edit'||action==='history'){$('service-inspector').close();if(action==='edit')openService(identity);else openReliabilityHistory(identity);}
  if(action==='check'){button.disabled=true;const result=await change('/api/checks','POST',{service_ids:[identity]});if(result)toast('Service check queued. Refresh this inspector after it finishes.');else button.disabled=false;}
 };
+
+function renderAbout(){
+ if(!model)return;
+ $('about-services').textContent=String(model.services.length);
+ $('about-incidents').textContent=String(model.incidents.filter(item=>item.state!=='resolved').length);
+ $('about-runner').textContent=model.active_run?'A check is in progress':model.summary.monitoring?'Idle · ready for checks':'Idle · no eligible services';
+ $('about-schedule').textContent=model.schedule.enabled?`Every ${model.schedule.interval_seconds} seconds`:'Stopped · manual checks available';
+ $('about-data-status').textContent=`Last workspace refresh: ${new Date().toLocaleTimeString()}.`;
+}

@@ -26,7 +26,9 @@ from triage_logs import triage
 
 MAX_BODY = 1024 * 1024
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-          "/styles.css": ("styles.css", "text/css; charset=utf-8")}
+          "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+          "/motion-ui.js": ("motion-ui.js", "text/javascript; charset=utf-8"),
+          "/vendor/motion-14.14.0.js": ("vendor/motion-14.14.0.js", "text/javascript; charset=utf-8")}
 
 
 def now():

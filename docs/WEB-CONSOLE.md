@@ -117,3 +117,9 @@ The UI remembers the service version when opening an edit or removal dialog. If 
 Requests have a 30-second browser deadline. If a write loses its connection or times out, refresh and inspect its result before repeating it: the server may already have completed the operation. Writes are never automatically retried. Workspace polling shares pending refreshes, and successful mutations request a fresh snapshot after any older refresh completes. Malformed or incomplete snapshots preserve the last usable model and show a connection error.
 
 Run `node --test tests/test_frontend_preferences.js tests/test_frontend_requests.js` to check frontend preference and request boundaries. The checks workflow now runs these alongside JavaScript syntax validation in a separate frontend job. See [Day 6.5](DAY-6.5-REPORT.md).
+
+## About SignalDesk
+
+Open **About SignalDesk** from the navigation, command search or the `#about` URL. The page explains the service-check-to-incident workflow, the investigation tools, background refreshes and schedules, local database/browser storage and report handling. Expand its questions for guidance on sampled health, missing evidence, open incidents, timeouts, edit conflicts and root-cause limitations.
+
+The workspace summary uses the existing overview data for configured services, active incidents, runner state and schedule state. Its refresh time is shown; a failed connection labels previously loaded figures as stale. The explanatory content remains readable without a successful overview request. Page actions lead to the existing services, history, incident and reliability screens.

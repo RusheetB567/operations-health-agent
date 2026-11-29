@@ -112,3 +112,5 @@ The [Day 6 report](docs/DAY-SIX-REPORT.md) introduces persistent configuration c
 [Day 6.4](docs/DAY-6.4-REPORT.md) adds service inspectors, watchlists and saved service views to the console.
 
 [Day 6.5](docs/DAY-6.5-REPORT.md) hardens concurrent service edits, frontend requests and workspace refresh recovery.
+
+The console’s **About SignalDesk** page explains how checks, incidents, background tasks and local data storage work, alongside a current workspace summary.
