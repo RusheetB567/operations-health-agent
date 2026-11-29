@@ -108,3 +108,7 @@ SignalDesk now includes [service reliability objectives](docs/DAY-FIVE-REPORT.md
 The [Day 5 wrap-up](docs/DAY-FIVE-WRAP-UP.md) covers objectives, observation history, evidence gaps and descriptive reliability trends.
 
 The [Day 6 report](docs/DAY-SIX-REPORT.md) introduces persistent configuration change history for service and reliability objective edits.
+
+[Day 6.4](docs/DAY-6.4-REPORT.md) adds service inspectors, watchlists and saved service views to the console.
+
+[Day 6.5](docs/DAY-6.5-REPORT.md) hardens concurrent service edits, frontend requests and workspace refresh recovery.
