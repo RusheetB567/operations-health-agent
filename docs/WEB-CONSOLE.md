@@ -89,3 +89,7 @@ On Reliability, filter the review panel to separate saved-target misses, missing
 ## Export a reliability handoff
 
 Filter the reliability review, choose Export this review, preview Markdown or JSON, then Save local snapshot. The exact preview is saved under reports/reliability-exports with a displayed checksum. Snapshots include target settings and evidence counts but exclude endpoint fields and investigation notes. The shared preview cache keeps eight previews for 15 minutes. See [Day 5.6](DAY-5.6-REPORT.md).
+
+## Configuration change history
+
+Open Change history to review service and availability/latency objective edits. Refresh after a change, search the loaded records or load older pages. The latest 1,000 records survive restarts; records begin when this feature is installed. Endpoint addresses and notes are excluded, while names and groups remain visible. Endpoint edits increment the displayed revision. This local record has no authenticated actor attribution or tamper protection. See [Day 6](DAY-SIX-REPORT.md).

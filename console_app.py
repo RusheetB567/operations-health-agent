@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 
 import psutil
 from http_checks import http_url
@@ -122,12 +122,53 @@ CREATE TABLE IF NOT EXISTS triages(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,
                     db.execute(f"ALTER TABLE {table} ADD COLUMN maintenance_version INTEGER NOT NULL DEFAULT 0")
             if "source" not in {column["name"] for column in db.execute("PRAGMA table_info(runs)")}:
                 db.execute("ALTER TABLE runs ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
+            self._init_change_history(db)
             saved = db.execute("SELECT value FROM console_settings WHERE key='interval_seconds'").fetchone()
             self.schedule_interval = saved[0] if saved and 10 <= saved[0] <= 3600 else 60
             db.execute("UPDATE runs SET state='interrupted',finished_at=?,error='Console restarted before this run completed.' WHERE state IN ('queued','running')", (now(),))
 
         self.scheduler = threading.Thread(target=self._schedule_loop, name="console-scheduler", daemon=True)
         self.scheduler.start()
+
+    @staticmethod
+    def _init_change_history(db):
+        # Triggers make the change and its history one transaction, including bulk edits.
+        db.execute("CREATE TABLE IF NOT EXISTS configuration_changes(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at TEXT NOT NULL,kind TEXT NOT NULL,service_id TEXT NOT NULL,service_name TEXT NOT NULL,before_value TEXT,after_value TEXT)")
+        definitions = {
+            "services": ("service", ["name", "group_name", "protocol", "timeout", "expected_status", "enabled", "revision"]),
+            "objectives": ("availability", ["target_percent", "window_hours", "min_samples"]),
+            "latency_objectives": ("latency", ["enabled", "threshold_ms", "target_percent"]),
+        }
+        for table, (kind, fields) in definitions.items():
+            for action in ("INSERT", "UPDATE", "DELETE"):
+                side = "OLD" if action == "DELETE" else "NEW"
+                identity = f"{side}.id" if table == "services" else f"{side}.service_id"
+                name = f"{side}.name" if table == "services" else f"COALESCE((SELECT name FROM services WHERE id={identity}),'Removed service')"
+                def snapshot(prefix):
+                    return "json_object(" + ",".join(f"'{field}',{prefix}.{field}" for field in fields) + ")"
+                before = "NULL" if action == "INSERT" else snapshot("OLD")
+                after = "NULL" if action == "DELETE" else snapshot("NEW")
+                condition = " WHEN " + " OR ".join(f"OLD.{field} IS NOT NEW.{field}" for field in fields) if action == "UPDATE" else ""
+                db.execute(f"""CREATE TRIGGER IF NOT EXISTS history_{table}_{action.lower()}
+                    AFTER {action} ON {table}{condition} BEGIN
+                    INSERT INTO configuration_changes(created_at,kind,service_id,service_name,before_value,after_value)
+                    VALUES(strftime('%Y-%m-%dT%H:%M:%fZ','now'),'{kind}.{action.lower()}',{identity},{name},{before},{after});
+                    DELETE FROM configuration_changes WHERE id <= (SELECT COALESCE(MAX(id),0)-1000 FROM configuration_changes);
+                    END""")
+
+    def change_history(self, before=None):
+        if before is not None and (type(before) is not int or before < 1):
+            raise RequestError("History cursor must be a positive integer.")
+        with self.db() as db:
+            rows = db.execute("SELECT * FROM configuration_changes WHERE (? IS NULL OR id < ?) ORDER BY id DESC LIMIT 101", (before, before)).fetchall()
+        items = []
+        for row in rows[:100]:
+            item = dict(row)
+            for field in ("before_value", "after_value"):
+                item[field] = json.loads(item[field]) if item[field] is not None else None
+            items.append(item)
+        return {"items": items, "next_cursor": items[-1]["id"] if len(rows) > 100 else None,
+                "retention_limit": 1000, "scope": "Local service and objective edits recorded since this feature was installed. No authenticated actor attribution."}
 
     def schedule_status(self):
         with self.lock:
@@ -989,6 +1030,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     if path == "/":
                         data = data.replace("__CONSOLE_TOKEN__", self.state.token)
                     return self.response(200, data, content_type)
+                if path == "/api/changes":
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if set(query) - {"before"} or ("before" in query and (len(query["before"]) != 1 or not query["before"][0].isascii() or not query["before"][0].isdigit() or len(query["before"][0]) > 18)):
+                        raise RequestError("Use a single positive integer history cursor.")
+                    return self.response(200, self.state.change_history(int(query["before"][0]) if "before" in query else None))
                 if path == "/api/reliability/review":
                     return self.response(200,self.state.reliability_review())
                 if path.startswith("/api/reliability/"):

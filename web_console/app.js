@@ -2,8 +2,10 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let changeItems=[], changeCursor=null, changeBusy=false;
 let model = null, editing = null, deleting = null, loading = false, toastTimer;
 const titles = {
+ changes: ['CONFIGURATION CONTEXT', 'Understand what changed.', 'Review local service and reliability objective edits before investigating a failure.', 'Change history'],
  reliability: ['RELIABILITY OVER TIME', 'Turn observations into objectives.', 'Understand sampled health, evidence coverage and your failure allowance.', 'Reliability'],
  incidents: ['RESPOND WITH CONTEXT', 'Give every failure a clear next step.', 'Acknowledge failures, record your investigation and verify recovery.', 'Incidents'],
  overview: ['YOUR OPERATIONS, IN ONE PLACE', 'A clearer view of your services.', 'Check what’s running. Understand what isn’t. Keep the evidence.', 'Overview'],
@@ -89,6 +91,7 @@ function navigate() {
  document.querySelectorAll('.page').forEach(p=>p.hidden=p.id!==`page-${view}`);
  document.querySelectorAll('[data-view]').forEach(b=>{b.classList.toggle('active',b.dataset.view===view); b.setAttribute('aria-current',b.dataset.view===view ? 'page' : 'false');});
  const t=titles[view]; ['page-eyebrow','page-title','page-subtitle','breadcrumb-label'].forEach((id,i)=>$(id).textContent=t[i]);
+ if(view==='changes') loadChanges();
  if(view==='reliability') loadReliability();
  if(view==='evidence') loadEvidence();
  if(view==='triage') api('/api/triage/latest').then(r=>renderTriage(r.summary)).catch(e=>toast(e.message,true));
@@ -434,3 +437,24 @@ window.addEventListener('hashchange',navigate);
 navigate();refresh();
 setInterval(()=>{if(!document.hidden)refresh();},2000);
 
+
+function renderChanges() {
+ const query=$('change-search').value.toLowerCase();
+ const items=changeItems.filter(item=>JSON.stringify(item).toLowerCase().includes(query));
+ $('change-count').textContent=`${items.length} matching entries / ${changeItems.length} loaded`;
+ const values=value=>value===null?'—':Object.entries(value).map(([key,val])=>`${key}: ${val}`).join(' · ');
+ $('change-table').innerHTML=items.length?`<div class="table-wrap"><table><thead><tr><th>When</th><th>Service</th><th>Action</th><th>Before</th><th>After</th></tr></thead><tbody>${items.map(item=>`<tr><td>${esc(date(item.created_at))}</td><td>${esc(item.service_name)}</td><td>${esc(item.kind)}</td><td>${esc(values(item.before_value))}</td><td>${esc(values(item.after_value))}</td></tr>`).join('')}</tbody></table></div>`:empty('No matching changes', 'Service and objective edits appear here after they are saved.');
+ $('change-more').hidden=changeCursor===null;
+}
+async function loadChanges(older=false) {
+ if(changeBusy)return;
+ changeBusy=true;$('change-refresh').disabled=true;$('change-more').disabled=true;
+ try {
+  const result=await api('/api/changes'+(older&&changeCursor?`?before=${changeCursor}`:''));
+  changeItems=older?[...changeItems,...result.items]:result.items;changeCursor=result.next_cursor;renderChanges();
+ } catch(error){toast(error.message,true);}
+ finally{changeBusy=false;$('change-refresh').disabled=false;$('change-more').disabled=false;}
+}
+$('change-search').addEventListener('input',renderChanges);
+$('change-refresh').addEventListener('click',()=>loadChanges());
+$('change-more').addEventListener('click',()=>loadChanges(true));
